@@ -44,4 +44,6 @@ For live diagnostics, use the macOS unified log. Performance records report capt
 
 ## License
 
-FrameBridge is licensed under the [MIT License](LICENSE).
+FrameBridge is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
+
+Copies previously distributed under the [MIT License](https://github.com/7uvss/FrameBridge/blob/6cd92348bb90375ed1714306d3198335e3f9795d/LICENSE) retain the rights granted by that license.

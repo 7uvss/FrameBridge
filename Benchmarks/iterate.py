@@ -26,7 +26,7 @@ def snapshot(dest):
     dest.mkdir()
     shutil.copytree(ROOT / "Sources", dest / "Sources")
     shutil.copytree(ROOT / "Assets", dest / "Assets")
-    for name in ("Info.plist", "build.sh"):
+    for name in ("Info.plist", "build.sh", "LICENSE", "COPYRIGHT"):
         shutil.copy2(ROOT / name, dest / name)
     if (ROOT / ".signing-identity").is_file():
         shutil.copy2(ROOT / ".signing-identity", dest / ".signing-identity")

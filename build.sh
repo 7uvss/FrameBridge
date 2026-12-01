@@ -8,7 +8,7 @@ stage=$(mktemp -d "${dest:h}/.framebridge-build.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 app="$stage/FrameBridge.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp Sources/Pipeline.metal "$app/Contents/Resources/"
+cp Sources/Pipeline.metal LICENSE COPYRIGHT "$app/Contents/Resources/"
 iconset="$stage/FrameBridge.iconset"
 mkdir "$iconset"
 for size in 16 32 128 256 512; do
