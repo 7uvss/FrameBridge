@@ -41,3 +41,7 @@ For live diagnostics, use the macOS unified log. Performance records report capt
 ```sh
 /usr/bin/log show --last 5m --predicate 'subsystem == "local.framebridge.preview" AND category == "performance"'
 ```
+
+## License
+
+FrameBridge is licensed under the [MIT License](LICENSE).
