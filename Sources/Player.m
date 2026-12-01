@@ -3,9 +3,34 @@
 #import <simd/simd.h>
 #import <objc/runtime.h>
 #import <os/log.h>
-
-static char captureArrivalKey, vtMidpointKey;
 #import <QuartzCore/QuartzCore.h>
+
+static char captureArrivalKey, vtMidpointKey, midpointReadyKey, refinedMidpointKey;
+
+typedef struct {
+    double gpuStart, gpuEnd, presented;
+} RenderTiming;
+
+typedef struct {
+    double values[128];
+    NSUInteger count;
+} TimingSeries;
+
+static void recordTiming(TimingSeries *series,double milliseconds) {
+    if(series->count<128 && isfinite(milliseconds) && milliseconds>=0)
+        series->values[series->count++]=milliseconds;
+}
+
+static int compareTiming(const void *a,const void *b) {
+    double left=*(const double *)a, right=*(const double *)b;
+    return (left>right)-(right>left);
+}
+
+static double percentile(TimingSeries *series,double q) {
+    if(!series->count) return -1;
+    qsort(series->values,series->count,sizeof(double),compareTiming);
+    return series->values[(NSUInteger)ceil(series->count*q)-1];
+}
 
 @implementation Player {
     MetalEngine *_engine, *_updatedMotion;
@@ -18,6 +43,7 @@ static char captureArrivalKey, vtMidpointKey;
     struct {
         unsigned vtStarted, vtReady, vtQueued, vtPresented;
         unsigned metalStarted, metalReady, metalBusySlots;
+        unsigned refinedPresented;
     } _metrics;
     os_log_t _performanceLog;
     NSUInteger _epoch;
@@ -35,7 +61,11 @@ static char captureArrivalKey, vtMidpointKey;
     NSMutableArray<VTFrameProcessorFrame *> *_pending;
     double _offset, _firstArrival, _firstPTS, _maxSourceGap;
     CMTime _lastLatencyStamp;
-    NSMutableArray<NSNumber *> *_originalLatency;
+    struct {
+        TimingSeries originalLatency, originalQueue, originalDisplay;
+        TimingSeries vtReady, metalReady, midpointQueue, midpointDisplay;
+        TimingSeries submitToGPU, gpuRender, gpuToPresent;
+    } _timing;
     dispatch_semaphore_t _inflight;
 }
 - (id<MTLRenderPipelineState>)screenPipeline:(id<MTLLibrary>)library error:(NSError **)error {
@@ -71,7 +101,6 @@ static char captureArrivalKey, vtMidpointKey;
     if(!_engine) return nil;
     NSNumber *bufferMS=[NSBundle.mainBundle objectForInfoDictionaryKey:@"FrameBridgeDetailBufferMS"];
     _detailBufferSeconds=bufferMS ? bufferMS.doubleValue/1000 : 0.040;
-    _originalLatency=[NSMutableArray array];
     _pending=[NSMutableArray array];
     // A fallback interpolation job can outlive the display deadline for an original.
     _displayQueue=[_engine.device newCommandQueue];
@@ -110,7 +139,7 @@ static char captureArrivalKey, vtMidpointKey;
 - (void)reset {
     _capturePhase=0;
     _previous=nil; _maxSourceGap=0; _selected=0; _fault=nil;
-    @synchronized(self) { memset(&_metrics,0,sizeof(_metrics)); [_pending removeAllObjects]; [_originalLatency removeAllObjects]; _lastLatencyStamp=kCMTimeInvalid; _displayed=nil; _lastContentPresentation=_maxPresentationGap=0; _lastContentStamp=kCMTimeInvalid; _epoch++; _slowGaps=_missedSlots=_longPairs=0; _presentedMids=_presented=_overruns=_generated=0; }
+    @synchronized(self) { memset(&_metrics,0,sizeof(_metrics)); [_pending removeAllObjects]; memset(&_timing,0,sizeof(_timing)); _lastLatencyStamp=kCMTimeInvalid; _displayed=nil; _lastContentPresentation=_maxPresentationGap=0; _lastContentStamp=kCMTimeInvalid; _epoch++; _slowGaps=_missedSlots=_longPairs=0; _presentedMids=_presented=_overruns=_generated=0; }
 }
 // Queue the source immediately so it can be displayed if the midpoint arrives late.
 - (BOOL)submitNativeFrom:(VTFrameProcessorFrame *)left to:(VTFrameProcessorFrame *)right {
@@ -125,14 +154,18 @@ static char captureArrivalKey, vtMidpointKey;
     }
     dispatch_async(_nativeQueue,^{ @autoreleasepool {
         NSError *error=nil;
+        double arrival=[objc_getAssociatedObject(right,&captureArrivalKey) doubleValue];
         __block VTFrameProcessorFrame *queuedGuide=nil;
         VTFrameProcessorFrame *mid=[model guidedMidpointFrom:left to:right guideReady:^(VTFrameProcessorFrame *guide) {
+            double ready=CACurrentMediaTime();
             @synchronized(self) {
                 if(epoch!=self->_epoch) return;
                 self->_metrics.vtReady++;
+                if(arrival>0) recordTiming(&self->_timing.vtReady,(ready-arrival)*1000);
                 NSUInteger at=[self->_pending indexOfObjectIdenticalTo:right];
                 if(at==NSNotFound) { self->_overruns++; return; }
                 objc_setAssociatedObject(guide,&vtMidpointKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(guide,&midpointReadyKey,@(ready),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 [self->_pending insertObject:guide atIndex:at];
                 queuedGuide=guide;
                 self->_metrics.vtQueued++;
@@ -152,6 +185,8 @@ static char captureArrivalKey, vtMidpointKey;
             NSUInteger at=[self->_pending indexOfObjectIdenticalTo:queuedGuide];
             if(at!=NSNotFound) {
                 objc_setAssociatedObject(mid,&vtMidpointKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(mid,&midpointReadyKey,objc_getAssociatedObject(queuedGuide,&midpointReadyKey),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(mid,&refinedMidpointKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 self->_pending[at]=mid;
             }
         }
@@ -180,14 +215,18 @@ static char captureArrivalKey, vtMidpointKey;
         while(first<=count && start+first*step<=due) first++;
         NSError *error=nil;
         NSArray *frames=first<=count ? [engine between:left and:right count:count startingAt:first error:&error] : nil;
+        double ready=CACurrentMediaTime();
+        double arrival=[objc_getAssociatedObject(right,&captureArrivalKey) doubleValue];
         @synchronized(self) {
             self->_metalBusy=NO;
             if(epoch!=self->_epoch) return;
             NSUInteger at=[self->_pending indexOfObjectIdenticalTo:right];
             self->_metrics.metalReady+=(unsigned)frames.count;
+            if(frames.count && arrival>0) recordTiming(&self->_timing.metalReady,(ready-arrival)*1000);
             NSUInteger inserted=0;
             if(at!=NSNotFound) for(VTFrameProcessorFrame *mid in frames) {
                 if(self->_displayed && CMTimeCompare(mid.presentationTimeStamp,self->_displayed.presentationTimeStamp)<=0) continue;
+                objc_setAssociatedObject(mid,&midpointReadyKey,@(ready),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 [self->_pending insertObject:mid atIndex:at++];
                 inserted++;
             }
@@ -266,13 +305,8 @@ static char captureArrivalKey, vtMidpointKey;
         if(_nativeOutput) rates=[NSString stringWithFormat:@"原生输出 · 显示 %.0f",_presented/t];
         else rates=[NSString stringWithFormat:@"固定 30→60 · 选取 %.0f + 补 %.0f · 显示 %.0f · 上屏补帧 %.0f · 跳过 %lu",
                _selected/t,_generated/t,_presented/t,_presentedMids/t,(unsigned long)_overruns];
-        double latency=0;
-        if(_originalLatency.count) {
-            [_originalLatency sortUsingSelector:@selector(compare:)];
-            latency=_originalLatency[(_originalLatency.count-1)/2].doubleValue;
-            rates=[rates stringByAppendingFormat:@" · 软件 %.0f ms",latency];
-            [_originalLatency removeAllObjects];
-        }
+        double latency=percentile(&_timing.originalLatency,0.5);
+        if(latency>=0) rates=[rates stringByAppendingFormat:@" · 软件 %.0f ms",latency];
         if(_longPairs || _missedSlots)
             rates=[rates stringByAppendingFormat:@" · 输入断档 %lu / 未补 %lu",(unsigned long)_longPairs,(unsigned long)_missedSlots];
         rates=[rates stringByAppendingFormat:@" · 最长换帧 %.1f ms / 原帧 %.1f ms · 慢间隔 %lu",
@@ -282,15 +316,26 @@ static char captureArrivalKey, vtMidpointKey;
                 @"interval_s=%.4f native=%d capture_fps=%.2f capture_drops=%lu selected=%lu "
                  "vt_started=%u vt_ready=%u vt_queued=%u vt_presented=%u "
                  "metal_started=%u metal_ready=%u metal_queued=%lu metal_presented=%lu metal_busy_slots=%u "
-                 "presented=%lu original_presented=%lu slow_gaps=%lu max_gap_ms=%.2f original_latency_p50_ms=%.2f",
+                 "presented=%lu original_presented=%lu slow_gaps=%lu max_gap_ms=%.2f original_latency_p50_ms=%.2f original_latency_p95_ms=%.2f "
+                 "original_wait_to_submit_p95_ms=%.2f original_submit_to_present_p95_ms=%.2f "
+                 "vt_input_to_ready_p95_ms=%.2f metal_input_to_ready_p95_ms=%.2f "
+                 "midpoint_ready_to_submit_p95_ms=%.2f midpoint_submit_to_present_p95_ms=%.2f "
+                 "submit_to_gpu_p95_ms=%.2f gpu_render_p95_ms=%.2f gpu_to_present_p95_ms=%.2f "
+                 "refined_presented=%u",
                 t,_nativeOutput,captureFPS,(unsigned long)drops,(unsigned long)_selected,
                 _metrics.vtStarted,_metrics.vtReady,_metrics.vtQueued,_metrics.vtPresented,
                 _metrics.metalStarted,_metrics.metalReady,(unsigned long)(_generated-_metrics.vtQueued),
                 (unsigned long)(_presentedMids-_metrics.vtPresented),_metrics.metalBusySlots,
                 (unsigned long)_presented,(unsigned long)(_presented-_presentedMids),
-                (unsigned long)_slowGaps,_maxPresentationGap*1000,latency>0 ? latency : -1];
+                (unsigned long)_slowGaps,_maxPresentationGap*1000,latency,percentile(&_timing.originalLatency,0.95),
+                percentile(&_timing.originalQueue,0.95),percentile(&_timing.originalDisplay,0.95),
+                percentile(&_timing.vtReady,0.95),percentile(&_timing.metalReady,0.95),
+                percentile(&_timing.midpointQueue,0.95),percentile(&_timing.midpointDisplay,0.95),
+                percentile(&_timing.submitToGPU,0.95),percentile(&_timing.gpuRender,0.95),
+                percentile(&_timing.gpuToPresent,0.95),_metrics.refinedPresented];
         }
         memset(&_metrics,0,sizeof(_metrics));
+        memset(&_timing,0,sizeof(_timing));
         _slowGaps=0;
         _maxPresentationGap=_maxSourceGap=0;
         _longPairs=_missedSlots=0;
@@ -330,6 +375,13 @@ static char captureArrivalKey, vtMidpointKey;
     _overruns+=i;
     _displayed=frame;
     return YES;
+}
+// Either callback may arrive first. Pair only distinct onscreen presentations.
+- (void)recordRenderTiming:(RenderTiming)render submitted:(double)submitted {
+    if(render.gpuStart<=0 || render.gpuEnd<=0 || render.presented<=0) return;
+    recordTiming(&_timing.submitToGPU,(render.gpuStart-submitted)*1000);
+    recordTiming(&_timing.gpuRender,(render.gpuEnd-render.gpuStart)*1000);
+    recordTiming(&_timing.gpuToPresent,(render.presented-render.gpuEnd)*1000);
 }
 - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {}
 - (void)drawInMTKView:(MTKView *)view {
@@ -391,6 +443,10 @@ static char captureArrivalKey, vtMidpointKey;
     CMTime stamp=frame.presentationTimeStamp;
     double arrival=[objc_getAssociatedObject(frame,&captureArrivalKey) doubleValue];
     BOOL vtMidpoint=arrival==0 && objc_getAssociatedObject(frame,&vtMidpointKey)!=nil;
+    double ready=arrival>0 ? arrival : [objc_getAssociatedObject(frame,&midpointReadyKey) doubleValue];
+    BOOL refined=vtMidpoint && objc_getAssociatedObject(frame,&refinedMidpointKey)!=nil;
+    __block RenderTiming render={0};
+    __block double submitted=0;
     [drawable addPresentedHandler:^(id<MTLDrawable> d){
         double presented=d.presentedTime;
         if(presented<=0) return;
@@ -406,19 +462,39 @@ static char captureArrivalKey, vtMidpointKey;
             self->_lastContentPresentation=presented;
             self->_lastContentStamp=stamp;
             self->_presented++;
-            if(arrival==0) self->_presentedMids++;
+            if(arrival==0) {
+                self->_presentedMids++;
+                if(ready>0) recordTiming(&self->_timing.midpointQueue,(submitted-ready)*1000);
+                recordTiming(&self->_timing.midpointDisplay,(presented-submitted)*1000);
+            }
             if(vtMidpoint) self->_metrics.vtPresented++;
+            if(refined) self->_metrics.refinedPresented++;
+            render.presented=presented;
+            [self recordRenderTiming:render submitted:submitted];
             if(arrival>0 && (!CMTIME_IS_VALID(self->_lastLatencyStamp) || CMTimeCompare(stamp,self->_lastLatencyStamp)>0)) {
                 self->_lastLatencyStamp=stamp;
-                if(self->_originalLatency.count<256) [self->_originalLatency addObject:@((presented-arrival)*1000)];
+                recordTiming(&self->_timing.originalLatency,(presented-arrival)*1000);
+                recordTiming(&self->_timing.originalQueue,(submitted-arrival)*1000);
+                recordTiming(&self->_timing.originalDisplay,(presented-submitted)*1000);
             }
         }
         if(self->_presentationObserver) self->_presentationObserver(stamp,presented);
     }];
-    [cmd addCompletedHandler:^(id<MTLCommandBuffer> c){(void)frame.buffer; CFRelease(y);CFRelease(uv);dispatch_semaphore_signal(self->_inflight);}];
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer> c){
+        (void)frame.buffer;
+        CFRelease(y); CFRelease(uv);
+        dispatch_semaphore_signal(self->_inflight);
+        @synchronized(self) {
+            if(epoch!=self->_epoch) return;
+            render.gpuStart=c.GPUStartTime;
+            render.gpuEnd=c.GPUEndTime;
+            [self recordRenderTiming:render submitted:submitted];
+        }
+    }];
     if(paced) [cmd presentDrawable:drawable afterMinimumDuration:0.013];
     else if(target>CACurrentMediaTime()) [cmd presentDrawable:drawable atTime:target];
     else [cmd presentDrawable:drawable];
+    submitted=CACurrentMediaTime();
     [cmd commit];
     _lastDrawn=frame; _lastDrawSize=size; _lastDrawTime=now;
 }

@@ -64,6 +64,8 @@ static CVPixelBufferPoolRef makePool(int w,int h) {
     VTFrameProcessorFrame *guide=[self scale:small pool:_high error:error];
     if(!guide) return ready ? small : nil;
     if(!donor) return guide;
+    // Upscaling can overlap display consumption; check again before dispatching Metal.
+    if(needsRefinement && !needsRefinement()) return small;
     return [_predictor restoreDetailIn:guide from:donor left:a right:b error:error] ?: guide;
 }
 - (void)dealloc {

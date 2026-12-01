@@ -35,3 +35,9 @@ python3 Benchmarks/run.py --out /tmp/framebridge.json
 ```
 
 The report includes distinct frames presented, generated frames presented, and original-frame latency from capture callback to display. For an example with recorded gameplay, see the [0.11.6 replay results](Benchmarks/verified-0.11.6.json).
+
+For live diagnostics, use the macOS unified log. Performance records report capture rate, original and generated frames presented, gaps over 22 ms, and P95 latency for interpolation, GPU queueing, rendering, and the wait from GPU completion to presentation. A value of `-1` means the interval had no sample for that stage.
+
+```sh
+/usr/bin/log show --last 5m --predicate 'subsystem == "local.framebridge.preview" AND category == "performance"'
+```
